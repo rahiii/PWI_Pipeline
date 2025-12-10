@@ -1,0 +1,80 @@
+model: raft  # raft or voxelmorph
+
+# ------------- input settings -------------
+input:
+  data_input:
+    path: RAFT/datasets
+    image_type: envelope_flow*.mat
+
+    image_resize:
+      width: 900
+      height: 900
+
+  normalization:
+    type: global_minmax        # global_minmax | per_frame | none
+    clip_min: 0.0
+    clip_max: 255.0
+
+# ------------- output settings -------------
+output:
+  path: checkpoints
+  name: raft
+
+# ------------- specific model settings -------------
+models:
+  raft:
+    model_settings:
+      small: false
+      iters: 12
+      dropout: 0.0
+      alternate_corr: false
+
+      pretrained:
+        use: false
+        path: null
+
+  voxelmorph:
+    model_settings:
+      in_channels: 2
+      enc_nf: [16, 32, 32, 32]
+      dec_nf: [32, 32, 32, 32, 32, 16, 16]
+
+      pretrained:
+        use: false
+        path: null
+
+# ------------- training settings -------------
+training:
+
+  # --------------------------
+  # RAFT training (step-based)
+  # --------------------------
+  raft:
+    batch_size: 1
+    lr: 1.0e-4
+    num_steps: 10000
+    weight_decay: 5.0e-5
+    epsilon: 1.0e-8
+    clip: 1.0
+    gamma: 0.8
+    mixed_precision: true
+    add_noise: false
+
+  # --------------------------
+  # VoxelMorph training (epoch-based)
+  # --------------------------
+  voxelmorph:
+    batch_size: 1
+    epochs: 200
+    lr: 1.0e-4
+    loss:
+      image_weight: 1.0
+      smooth_weight: 1.0
+
+# ------------- runtime settings -------------
+runtime:
+  gpu: [0]
+  num_workers: 4
+  checkpoint_dir: checkpoints
+  log_freq: 100
+  save_every: 1000
