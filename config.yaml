@@ -59,6 +59,9 @@ training:
     gamma: 0.8
     mixed_precision: true
     add_noise: false
+    loss:
+      type: ncc_loss  # sequence_loss | mse_loss | ncc_loss | (add other loss types here)
+      max_flow: 400
 
   # --------------------------
   # VoxelMorph training (epoch-based)

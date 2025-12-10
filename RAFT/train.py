@@ -75,6 +75,134 @@ def sequence_loss(flow_preds, flow_gt, valid, gamma=0.8, max_flow=MAX_FLOW):
     return flow_loss, metrics
 
 
+def mse_loss(flow_preds, flow_gt, valid, gamma=0.8, max_flow=MAX_FLOW):
+    """ MSE (L2) loss function defined over sequence of flow predictions """
+
+    n_predictions = len(flow_preds)
+    flow_loss = 0.0
+
+    # exclude invalid pixels and extremely large displacements
+    mag = torch.sum(flow_gt**2, dim=1).sqrt()
+    valid = (valid >= 0.5) & (mag < max_flow)
+
+    for i in range(n_predictions):
+        i_weight = gamma**(n_predictions - i - 1)
+        # MSE loss: squared difference instead of absolute difference
+        i_loss = (flow_preds[i] - flow_gt) ** 2
+        flow_loss += i_weight * (valid[:, None] * i_loss).mean()
+
+    epe = torch.sum((flow_preds[-1] - flow_gt)**2, dim=1).sqrt()
+    epe = epe.view(-1)[valid.view(-1)]
+
+    metrics = {
+        'epe': epe.mean().item(),
+        '1px': (epe < 1).float().mean().item(),
+        '3px': (epe < 3).float().mean().item(),
+        '5px': (epe < 5).float().mean().item(),
+    }
+
+    return flow_loss, metrics
+
+
+def ncc_loss(flow_preds, flow_gt, valid, gamma=0.8, max_flow=MAX_FLOW):
+    """ Normalized Cross-Correlation (NCC) loss function over sequence of flow predictions """
+    
+    n_predictions = len(flow_preds)
+    flow_loss = 0.0
+    
+    # exclude invalid pixels and extremely large displacements
+    mag = torch.sum(flow_gt**2, dim=1).sqrt()
+    valid = (valid >= 0.5) & (mag < max_flow)
+    
+    for i in range(n_predictions):
+        i_weight = gamma**(n_predictions - i - 1)
+        
+        # Flatten flow predictions and ground truth for NCC computation
+        pred_flat = flow_preds[i].permute(0, 2, 3, 1).contiguous()
+        gt_flat = flow_gt.permute(0, 2, 3, 1).contiguous()
+        valid_flat = valid.unsqueeze(-1)  # [B, H, W, 1]
+        
+        # Apply valid mask
+        pred_masked = pred_flat * valid_flat
+        gt_masked = gt_flat * valid_flat
+        
+        # Compute mean for each sample
+        num_valid = valid_flat.sum(dim=(1, 2, 3), keepdim=True).clamp(min=1)
+        pred_mean = pred_masked.sum(dim=(1, 2, 3), keepdim=True) / num_valid
+        gt_mean = gt_masked.sum(dim=(1, 2, 3), keepdim=True) / num_valid
+        
+        # Center the data
+        pred_centered = pred_masked - pred_mean
+        gt_centered = gt_masked - gt_mean
+        
+        # Compute NCC: sum((pred - pred_mean) * (gt - gt_mean)) / (std(pred) * std(gt))
+        numerator = (pred_centered * gt_centered).sum(dim=(1, 2, 3))
+        
+        pred_std = torch.sqrt((pred_centered ** 2).sum(dim=(1, 2, 3)).clamp(min=1e-8))
+        gt_std = torch.sqrt((gt_centered ** 2).sum(dim=(1, 2, 3)).clamp(min=1e-8))
+        
+        ncc = numerator / (pred_std * gt_std + 1e-8)
+        
+        # NCC ranges from -1 to 1, convert to loss (1 - NCC) so higher correlation = lower loss
+        # Average over batch and flow components
+        i_loss = (1.0 - ncc).mean()
+        
+        flow_loss += i_weight * i_loss
+    
+    epe = torch.sum((flow_preds[-1] - flow_gt)**2, dim=1).sqrt()
+    epe = epe.view(-1)[valid.view(-1)]
+    
+    metrics = {
+        'epe': epe.mean().item(),
+        '1px': (epe < 1).float().mean().item(),
+        '3px': (epe < 3).float().mean().item(),
+        '5px': (epe < 5).float().mean().item(),
+    }
+    
+    return flow_loss, metrics
+
+
+# Loss function registry
+LOSS_REGISTRY = {
+    'sequence_loss': sequence_loss,
+    'mse_loss': mse_loss,
+    'ncc_loss': ncc_loss,
+    # Add other loss functions here as you create them
+    # Example:
+    # 'charbonnier_loss': charbonnier_loss,
+}
+
+
+def get_loss_function(loss_type, loss_config=None):
+    """
+    Get loss function from registry based on type.
+    
+    Args:
+        loss_type: String name of the loss function (e.g., 'sequence_loss')
+        loss_config: Dictionary with loss-specific configuration parameters
+    
+    Returns:
+        Loss function callable
+    """
+    if loss_type not in LOSS_REGISTRY:
+        raise ValueError(
+            f"Unknown loss type: {loss_type}. "
+            f"Available losses: {list(LOSS_REGISTRY.keys())}"
+        )
+    
+    loss_fn = LOSS_REGISTRY[loss_type]
+    
+    # Return a wrapper that applies loss_config if provided
+    if loss_config is not None:
+        def loss_wrapper(flow_preds, flow_gt, valid, **kwargs):
+            # Merge loss_config with kwargs (kwargs take precedence)
+            merged_config = {**loss_config, **kwargs}
+            return loss_fn(flow_preds, flow_gt, valid, **merged_config)
+        return loss_wrapper
+    
+    return loss_fn
+
+
 def count_parameters(model):
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
@@ -177,6 +305,10 @@ def train(args):
     train_loader = datasets.fetch_dataloader(args)
     optimizer, scheduler = fetch_optimizer(args, model)
 
+    # Get loss function from config
+    loss_fn = get_loss_function(args.loss_type, args.loss_config)
+    print(f"Using loss function: {args.loss_type}")
+
     total_steps = 0
     scaler = GradScaler(enabled=args.mixed_precision)
     logger = Logger(model, scheduler)
@@ -201,8 +333,8 @@ def train(args):
 
             with autocast(enabled=args.mixed_precision):
                 flow_predictions = model(image1, image2, iters=args.iters)
-                loss, metrics = sequence_loss(
-                    flow_predictions, flow, valid, args.gamma
+                loss, metrics = loss_fn(
+                    flow_predictions, flow, valid, gamma=args.gamma
                 )
 
             scaler.scale(loss).backward()
@@ -261,6 +393,7 @@ if __name__ == '__main__':
     parser.add_argument('--gamma', type=float, default=None)
     parser.add_argument('--add_noise', action='store_true')
     parser.add_argument('--alternate_corr', action='store_true')
+    parser.add_argument('--loss_type', type=str, default=None, help='loss function type (e.g., sequence_loss)')
 
     args = parser.parse_args()
 
@@ -340,6 +473,17 @@ if __name__ == '__main__':
         
         if not args.add_noise:
             args.add_noise = train_config.get('add_noise', False)
+        
+        # Loss configuration
+        loss_config = train_config.get('loss', {})
+        if not hasattr(args, 'loss_type') or args.loss_type is None:
+            args.loss_type = loss_config.get('type', 'sequence_loss')
+        
+        # Store loss config (excluding 'type' which is handled separately)
+        args.loss_config = {k: v for k, v in loss_config.items() if k != 'type'}
+        # Set max_flow from loss config if provided, otherwise use default
+        if 'max_flow' not in args.loss_config:
+            args.loss_config['max_flow'] = MAX_FLOW
     
     # Input settings
     input_config = config.get('input', {})
