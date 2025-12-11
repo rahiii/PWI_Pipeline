@@ -4,7 +4,10 @@ model: raft  # raft or voxelmorph
 input:
   data_input:
     path: RAFT/datasets
-    image_type: envelope_flow*.mat
+    image_type: envelope_flow*.mat  # Default pattern (used if channel_sources not specified)
+    # If specified, each channel will load from different file patterns
+    # Example: [envelope_flow*.mat, flow*.mat, envelope*.mat]
+    channel_sources: null  # null | [pattern1, pattern2, pattern3]
 
     image_resize:
       width: 900
@@ -19,6 +22,13 @@ input:
 output:
   path: checkpoints
   name: raft
+  displacement_path: output/displacement_field
+  # saves as .mat files with the following names: displacement_field_x.mat and displacement_field_y.mat
+  save_displacemntx: true # whether to save the displacement field x component
+  save_displacemnty: true # whether to save the displacement field y component
+  save_all_frames: false # if true, saves all frames as 3D array [H, W, D] where D is number of frames. If false, saves periodic snapshots.
+  save_displacement_freq: 5000 # frequency for periodic saving (only used if save_all_frames is false)
+
 
 # ------------- specific model settings -------------
 models:
@@ -59,9 +69,16 @@ training:
     gamma: 0.8
     mixed_precision: true
     add_noise: false
+
     loss:
       type: ncc_loss  # sequence_loss | mse_loss | ncc_loss | (add other loss types here)
       max_flow: 400
+
+    optimizer:
+      type: adamw
+      lr: 1.0e-4
+      weight_decay: 5.0e-5
+      epsilon: 1.0e-8
 
   # --------------------------
   # VoxelMorph training (epoch-based)

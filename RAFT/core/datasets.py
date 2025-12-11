@@ -40,23 +40,56 @@ class MatFileDataset(data.Dataset):
 
         self.mat_folder = mat_folder
         self.augmentor = augmentor
-        self.channel_sources = channel_sources
+        self.channel_sources = channel_sources if channel_sources else None
         self.image_size = image_size
         self.normalization = normalization or {'type': 'global_minmax', 'clip_min': 0.0, 'clip_max': 255.0}
 
         self.init_seed = False
         self.is_test = False
 
-        files = sorted(
-            glob(osp.join(mat_folder, image_pattern)),
-            key=numeric_sort_key
-        )
+        # If channel_sources is specified, use multi-channel loading
+        if self.channel_sources and len(self.channel_sources) > 0:
+            # Load files for each channel pattern
+            self.channel_files = []
+            for pattern in self.channel_sources:
+                files = sorted(
+                    glob(osp.join(mat_folder, pattern)),
+                    key=numeric_sort_key
+                )
+                if len(files) < 2:
+                    raise RuntimeError(f"Need at least 2 MAT files for pattern: {pattern}")
+                self.channel_files.append(files)
+            
+            # Verify all channels have the same number of files
+            num_files = len(self.channel_files[0])
+            for i, files in enumerate(self.channel_files):
+                if len(files) != num_files:
+                    raise RuntimeError(
+                        f"Channel {i} has {len(files)} files, but channel 0 has {num_files} files. "
+                        f"All channels must have the same number of files."
+                    )
+            
+            # Create image pairs: each pair contains lists of files for each channel
+            # Format: [([ch0_file1, ch1_file1, ch2_file1], [ch0_file2, ch1_file2, ch2_file2]), ...]
+            self.image_list = [
+                (
+                    [files[i] for files in self.channel_files],
+                    [files[i + 1] for files in self.channel_files]
+                )
+                for i in range(num_files - 1)
+            ]
+        else:
+            # Default: single pattern, same image for all channels
+            files = sorted(
+                glob(osp.join(mat_folder, image_pattern)),
+                key=numeric_sort_key
+            )
 
-        if len(files) < 2:
-            raise RuntimeError("Need at least 2 MAT files")
+            if len(files) < 2:
+                raise RuntimeError("Need at least 2 MAT files")
 
-        # pair consecutive frames
-        self.image_list = [(files[i], files[i + 1]) for i in range(len(files) - 1)]
+            # pair consecutive frames
+            self.image_list = [(files[i], files[i + 1]) for i in range(len(files) - 1)]
 
         # Only scan for global minmax if needed
         if self.normalization.get('type') == 'global_minmax':
@@ -77,7 +110,11 @@ class MatFileDataset(data.Dataset):
         self.gmin = gmin
         self.gmax = gmax if gmax > gmin else gmin + 1.0
 
-    def _load_mat(self, path):
+    def _load_mat_single_channel(self, path):
+        """
+        Load a single channel (2D array) from a .mat file.
+        Used internally for multi-channel loading.
+        """
         d = scipy.io.loadmat(path)
         k = [k for k in d if not k.startswith("__")][0]
         img = d[k].astype(np.float32)
@@ -115,13 +152,47 @@ class MatFileDataset(data.Dataset):
             else:
                 img = np.clip(img, clip_min, clip_max).astype(np.uint8)
 
-        # grayscale to rgb
-        if img.ndim == 2:
-            img = np.tile(img[..., None], (1, 1, 3))
-
         # Resize to configured dimensions
         img = cv2.resize(img, self.image_size, interpolation=cv2.INTER_LINEAR)
+        
+        # Ensure 2D
+        if img.ndim == 3:
+            img = img[:, :, 0]
+        
         return img
+
+    def _load_mat(self, path):
+        """
+        Load image from .mat file. Returns RGB [H, W, 3] if not using channel_sources,
+        or 2D [H, W] if using channel_sources.
+        """
+        img = self._load_mat_single_channel(path)
+        
+        # Convert grayscale to RGB if not using channel_sources
+        if not self.channel_sources and img.ndim == 2:
+            img = np.tile(img[..., None], (1, 1, 3))
+        
+        return img
+    
+    def _load_image_channels(self, file_paths):
+        """
+        Load image from multiple files, one for each channel.
+        
+        Args:
+            file_paths: List of file paths, one for each channel (R, G, B)
+        
+        Returns:
+            Combined image array [H, W, 3]
+        """
+        channels = []
+        for file_path in file_paths:
+            # Load single channel (2D array)
+            img = self._load_mat_single_channel(file_path)
+            channels.append(img)
+        
+        # Stack channels: [H, W, 3]
+        combined = np.stack(channels, axis=2)
+        return combined
 
     def __len__(self):
         return len(self.image_list)
@@ -129,8 +200,14 @@ class MatFileDataset(data.Dataset):
     def __getitem__(self, index):
 
         if self.is_test:
-            img1 = self._load_mat(self.image_list[index][0])
-            img2 = self._load_mat(self.image_list[index][1])
+            if self.channel_sources:
+                # Multi-channel: file_list is a list of files
+                img1 = self._load_image_channels(self.image_list[index][0])
+                img2 = self._load_image_channels(self.image_list[index][1])
+            else:
+                # Single pattern: file_list is a single file path
+                img1 = self._load_mat(self.image_list[index][0])
+                img2 = self._load_mat(self.image_list[index][1])
             img1 = torch.from_numpy(img1).permute(2, 0, 1).float()
             img2 = torch.from_numpy(img2).permute(2, 0, 1).float()
             return img1, img2
@@ -145,8 +222,15 @@ class MatFileDataset(data.Dataset):
 
         f1, f2 = self.image_list[index]
 
-        img1 = self._load_mat(f1)
-        img2 = self._load_mat(f2)
+        # Load images based on whether we're using multi-channel sources
+        if self.channel_sources:
+            # Multi-channel: f1 and f2 are lists of file paths
+            img1 = self._load_image_channels(f1)
+            img2 = self._load_image_channels(f2)
+        else:
+            # Single pattern: f1 and f2 are single file paths
+            img1 = self._load_mat(f1)
+            img2 = self._load_mat(f2)
 
         # dummy flow (use configured image size)
         flow = np.zeros((self.image_size[1], self.image_size[0], 2), dtype=np.float32)
@@ -183,6 +267,7 @@ def fetch_dataloader(args, TRAIN_DS='C'):
     # Dataset path and pattern
     mat_folder = data_input.get('path', 'datasets')
     image_pattern = data_input.get('image_type', 'envelope_flow*.mat')
+    channel_sources = data_input.get('channel_sources', None)
     
     # Resolve dataset path correctly
     # Config paths are relative to root, but we might be running from RAFT/ directory
@@ -227,6 +312,7 @@ def fetch_dataloader(args, TRAIN_DS='C'):
     train_dataset = MatFileDataset(
         mat_folder=mat_folder,
         image_pattern=image_pattern,
+        channel_sources=channel_sources,
         image_size=image_size,
         normalization=normalization
     )
@@ -242,7 +328,12 @@ def fetch_dataloader(args, TRAIN_DS='C'):
 
     print('Training with %d image pairs' % len(train_dataset))
     print(f'Dataset path: {mat_folder}')
-    print(f'Image pattern: {image_pattern}')
+    if channel_sources:
+        print(f'Channel sources: {channel_sources}')
+        print(f'Using multi-channel input: {len(channel_sources)} channels')
+    else:
+        print(f'Image pattern: {image_pattern}')
+        print(f'Using single pattern (same image for all 3 channels)')
     print(f'Image size: {image_size}')
     print(f'Normalization: {normalization["type"]}')
     print(f'Num workers: {num_workers}')
